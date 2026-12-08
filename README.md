@@ -13,11 +13,12 @@ For roughly the first 10,000 steps the ant makes what looks like chaos. Then it
 suddenly settles into a repeating 104-step pattern and builds a diagonal
 "highway" that goes on forever.
 
+**▶ Live demo: [csepimarci.github.io/langtons-ant](https://csepimarci.github.io/langtons-ant/)**
+
 ## Run it
 
-It's a single file with no dependencies: open `index.html` in a browser.
-To host it, push this repo and turn on **GitHub Pages** (Settings → Pages →
-deploy from the `main` branch).
+- **Online:** open the [live demo](https://csepimarci.github.io/langtons-ant/), hosted on GitHub Pages from `main`.
+- **Locally:** it's a single file with no dependencies: download `index.html` and open it in a browser.
 
 ## Controls
 
@@ -49,3 +50,7 @@ steps as fit in each frame (tens of millions per second on a typical machine).
   (copy-on-write if the ant ever comes back).
 - A safety cap stops the run before the tab uses too much memory. That's
   billions of steps, long after the highway has formed.
+
+## Tech
+
+One HTML file with plain JavaScript and the Canvas 2D API. No libraries, no build step.
