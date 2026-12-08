@@ -1,0 +1,396 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Langton's Ant: infinite grid</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; color: #cfe8ff; }
+  canvas { display: block; width: 100vw; height: 100vh; cursor: grab; touch-action: none; }
+  canvas.dragging { cursor: grabbing; }
+  #hud { position: fixed; top: 12px; left: 12px; width: 250px; padding: 12px 14px;
+    background: rgba(6, 10, 16, .85); border: 1px solid #1e2a36; border-radius: 10px;
+    font-size: 12px; user-select: none; backdrop-filter: blur(6px); }
+  #hud.hidden { display: none; }
+  h1 { font-size: 13px; margin: 0 0 8px; color: #5ec8ff; font-weight: 600; letter-spacing: .03em; }
+  .stat { display: flex; justify-content: space-between; gap: 12px; line-height: 1.65; }
+  .stat span { color: #7d93a8; }
+  .stat b { color: #fff; font-weight: 500; font-variant-numeric: tabular-nums; }
+  .row { display: flex; gap: 6px; margin-top: 9px; align-items: center; flex-wrap: wrap; }
+  button { background: #0f1822; color: #cfe8ff; border: 1px solid #26364a; border-radius: 6px;
+    padding: 4px 9px; font: inherit; cursor: pointer; }
+  button:hover { border-color: #5ec8ff; }
+  button.on { background: #5ec8ff; color: #001018; border-color: #5ec8ff; }
+  input[type=range] { flex: 1; accent-color: #5ec8ff; }
+  #speedLabel { width: 72px; text-align: right; color: #fff; }
+  #rules { margin-top: 10px; padding-top: 8px; border-top: 1px solid #1e2a36; color: #7d93a8; line-height: 1.55; }
+  #rules i { font-style: normal; color: #5ec8ff; }
+  #msg { margin-top: 8px; color: #ffcf6e; line-height: 1.5; display: none; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+
+<div id="hud">
+  <h1>LANGTON'S ANT</h1>
+  <div class="stat"><span>steps</span><b id="sSteps">0</b></div>
+  <div class="stat"><span>steps / sec</span><b id="sRate">0</b></div>
+  <div class="stat"><span>lit squares</span><b id="sLit">0</b></div>
+  <div class="stat"><span>ant at</span><b id="sPos">0, 0</b></div>
+  <div class="stat"><span>explored</span><b id="sSize">1 × 1</b></div>
+
+  <div class="row">
+    <button id="bPlay">Pause</button>
+    <button id="bStep">Step</button>
+    <button id="bReset">Reset</button>
+  </div>
+  <div class="row">
+    <span>speed</span>
+    <input id="speed" type="range" min="0" max="13" step="1">
+    <span id="speedLabel">MAX</span>
+  </div>
+  <div class="row">
+    <span>view</span>
+    <button id="bFit">Fit all</button>
+    <button id="bFollow">Follow ant</button>
+  </div>
+
+  <div id="rules">
+    <i>dark</i> square → turn right, light it up<br>
+    <i>lit</i> square → turn left, switch it off<br>
+    then step forward. Forever.<br>
+    <span style="color:#4a5d70">scroll = zoom · drag = pan · space = pause · H = hide panel</span>
+  </div>
+  <div id="msg"></div>
+</div>
+
+<script>
+(() => {
+'use strict';
+
+// ---------- World: an infinite grid stored as sparse 64×64 chunks of bits ----------
+const SHIFT = 6, CS = 1 << SHIFT, MASK = CS - 1, BYTES = (CS * CS) >> 3;
+const MAX_CHUNKS = 1600000;             // safety valve (~300 MB) so the tab never runs out of memory
+const FREEZE_DIST = 4;                  // chunks this far behind the ant get de-duplicated
+const LIGHT = 0xFFFFC85E;               // #5ec8ff as little-endian ABGR
+const BLACK = 0xFF000000;
+
+let chunks, list, pool, freezeIdx, cur, antX, antY, antD, steps, lit, minX, maxX, minY, maxY, halted;
+
+const key = (cx, cy) => (cx + 1048576) * 2097152 + (cy + 1048576);
+
+function getChunk(cx, cy) {
+  let c = chunks.get(key(cx, cy));
+  if (c) return c;
+  if (list.length >= MAX_CHUNKS) return null;
+  c = { cx, cy, bits: new Uint8Array(BYTES), lit: 0, shared: false };
+  chunks.set(key(cx, cy), c);
+  list.push(c);
+  return c;
+}
+
+function reset() {
+  chunks = new Map(); list = []; pool = new Map(); freezeIdx = 0;
+  antX = 0; antY = 0; antD = 0;       // 0 up, 1 right, 2 down, 3 left
+  cur = getChunk(0, 0);
+  steps = 0; lit = 0; halted = false;
+  minX = maxX = minY = maxY = 0;
+  msg.style.display = 'none';
+}
+
+// The hot loop. Everything lives in locals so the JIT can keep it tight.
+function simulate(n) {
+  if (halted) return 0;
+  let x = antX, y = antY, d = antD, c = cur, bits = c.bits, ccx = c.cx, ccy = c.cy;
+  let l = lit, cl = c.lit, x0 = minX, x1 = maxX, y0 = minY, y1 = maxY, i = 0;
+  for (; i < n; i++) {
+    const idx = ((y & MASK) << SHIFT) | (x & MASK);
+    const b = idx >> 3, m = 1 << (idx & 7), v = bits[b];
+    if (v & m) { bits[b] = v ^ m; d = (d + 3) & 3; l--; cl--; }   // lit  → turn left, switch off
+    else       { bits[b] = v | m; d = (d + 1) & 3; l++; cl++; }   // dark → turn right, light up
+    if (d === 0)      { y--; if (y < y0) y0 = y; }
+    else if (d === 1) { x++; if (x > x1) x1 = x; }
+    else if (d === 2) { y++; if (y > y1) y1 = y; }
+    else              { x--; if (x < x0) x0 = x; }
+    const ncx = x >> SHIFT, ncy = y >> SHIFT;
+    if (ncx !== ccx || ncy !== ccy) {
+      c.lit = cl;
+      const nc = getChunk(ncx, ncy);
+      if (!nc) { halted = true; i++; break; }
+      c = nc; ccx = ncx; ccy = ncy; cl = c.lit;
+      if (c.shared) { c.bits = c.bits.slice(); c.shared = false; }   // copy-on-write
+      bits = c.bits;
+    }
+  }
+  c.lit = cl; cur = c;
+  antX = x; antY = y; antD = d; lit = l; steps += i;
+  minX = x0; maxX = x1; minY = y0; maxY = y1;
+  if (halted) {
+    running = false;
+    msg.style.display = 'block';
+    msg.textContent = `Memory budget reached after ${fmt(steps)} steps. ` +
+      `The ant built its "highway" long ago and would march along it forever.`;
+  }
+  return i;
+}
+
+// Once the ant is on its highway the pattern behind it repeats, so chunks it has
+// left far behind are mostly identical. Let identical chunks share one bit array.
+function freezeFar() {
+  const acx = antX >> SHIFT, acy = antY >> SHIFT;
+  while (freezeIdx < list.length) {
+    const c = list[freezeIdx];
+    if (Math.max(Math.abs(c.cx - acx), Math.abs(c.cy - acy)) <= FREEZE_DIST) break;
+    freezeIdx++;
+    if (c.shared) continue;
+    const w = new Uint32Array(c.bits.buffer);
+    let h = 2166136261;
+    for (let i = 0; i < w.length; i++) h = Math.imul(h ^ w[i], 16777619);
+    let bucket = pool.get(h);
+    if (!bucket) pool.set(h, bucket = []);
+    let match = null;
+    outer: for (const a of bucket) {
+      for (let i = 0; i < BYTES; i++) if (a[i] !== c.bits[i]) continue outer;
+      match = a; break;
+    }
+    if (match) c.bits = match; else bucket.push(c.bits);
+    c.shared = true;
+  }
+}
+
+// ---------- View ----------
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+let W = 0, H = 0, dpr = 1, img = null, buf = null;
+let camX = 0.5, camY = 0.5, scale = 24, mode = 'fit';   // fit | follow | free
+
+function resize() {
+  dpr = Math.min(window.devicePixelRatio || 1, 2);
+  W = canvas.width = Math.floor(innerWidth * dpr);
+  H = canvas.height = Math.floor(innerHeight * dpr);
+  img = ctx.createImageData(W, H);
+  buf = new Uint32Array(img.data.buffer);
+}
+
+function updateView() {
+  if (mode === 'fit') {
+    const pad = 8;
+    const bw = maxX - minX + 1 + pad * 2, bh = maxY - minY + 1 + pad * 2;
+    const target = Math.min(32 * dpr, W / bw, H / bh);
+    const tx = (minX + maxX + 1) / 2, ty = (minY + maxY + 1) / 2;
+    scale *= Math.pow(target / scale, 0.2);
+    camX += (tx - camX) * 0.2;
+    camY += (ty - camY) * 0.2;
+  } else if (mode === 'follow') {
+    camX = antX + 0.5; camY = antY + 0.5;
+  }
+}
+
+function fillRect(x0, y0, x1, y1) {
+  if (x0 < 0) x0 = 0; if (y0 < 0) y0 = 0;
+  if (x1 > W) x1 = W; if (y1 > H) y1 = H;
+  if (x0 >= x1 || y0 >= y1) return;
+  for (let y = y0; y < y1; y++) buf.fill(LIGHT, y * W + x0, y * W + x1);
+}
+
+function drawChunkCells(c, s, ox, oy) {
+  const bits = c.bits, bx = c.cx * CS, by = c.cy * CS;
+  for (let b = 0; b < BYTES; b++) {
+    const v = bits[b];
+    if (!v) continue;
+    for (let k = 0; k < 8; k++) {
+      if (!(v & (1 << k))) continue;
+      const idx = (b << 3) | k;
+      const wx = bx + (idx & MASK), wy = by + (idx >> SHIFT);
+      const x0 = Math.floor(wx * s + ox), y0 = Math.floor(wy * s + oy);
+      let x1 = Math.floor((wx + 1) * s + ox), y1 = Math.floor((wy + 1) * s + oy);
+      if (x1 <= x0) x1 = x0 + 1;
+      if (y1 <= y0) y1 = y0 + 1;
+      fillRect(x0, y0, x1, y1);
+    }
+  }
+}
+
+function render() {
+  const s = scale, ox = W / 2 - camX * s, oy = H / 2 - camY * s;
+  buf.fill(BLACK);
+
+  const chunkPx = CS * s;
+  if (chunkPx < 3) {
+    // Zoomed far out: one dot per chunk that has anything lit.
+    const sz = Math.max(1, Math.round(chunkPx)), cs = CS * s;
+    for (let i = 0; i < list.length; i++) {
+      const c = list[i];
+      if (!c.lit) continue;
+      const sx = Math.floor(c.cx * cs + ox), sy = Math.floor(c.cy * cs + oy);
+      if (sz === 1) { if (sx >= 0 && sx < W && sy >= 0 && sy < H) buf[sy * W + sx] = LIGHT; }
+      else fillRect(sx, sy, sx + sz, sy + sz);
+    }
+  } else {
+    const cx0 = Math.floor(-ox / s / CS), cx1 = Math.floor((W - ox) / s / CS);
+    const cy0 = Math.floor(-oy / s / CS), cy1 = Math.floor((H - oy) / s / CS);
+    if ((cx1 - cx0 + 1) * (cy1 - cy0 + 1) > list.length) {
+      for (let i = 0; i < list.length; i++) {
+        const c = list[i];
+        if (c.lit && c.cx >= cx0 && c.cx <= cx1 && c.cy >= cy0 && c.cy <= cy1) drawChunkCells(c, s, ox, oy);
+      }
+    } else {
+      for (let cy = cy0; cy <= cy1; cy++)
+        for (let cx = cx0; cx <= cx1; cx++) {
+          const c = chunks.get(key(cx, cy));
+          if (c && c.lit) drawChunkCells(c, s, ox, oy);
+        }
+    }
+  }
+  ctx.putImageData(img, 0, 0);
+
+  // Grid net, fades in as you zoom in.
+  if (s >= 5) {
+    const a = Math.min(1, (s - 5) / 14);
+    ctx.strokeStyle = `rgba(70, 92, 115, ${0.18 + 0.32 * a})`;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    const gx0 = Math.floor(-ox / s), gx1 = Math.ceil((W - ox) / s);
+    const gy0 = Math.floor(-oy / s), gy1 = Math.ceil((H - oy) / s);
+    for (let gx = gx0; gx <= gx1; gx++) { const px = Math.floor(gx * s + ox) + 0.5; ctx.moveTo(px, 0); ctx.lineTo(px, H); }
+    for (let gy = gy0; gy <= gy1; gy++) { const py = Math.floor(gy * s + oy) + 0.5; ctx.moveTo(0, py); ctx.lineTo(W, py); }
+    ctx.stroke();
+  }
+
+  // The ant.
+  const ax = (antX + 0.5) * s + ox, ay = (antY + 0.5) * s + oy;
+  ctx.fillStyle = '#ff5d4a';
+  if (s >= 8) {
+    const r = s * 0.38;
+    ctx.save();
+    ctx.translate(ax, ay);
+    ctx.rotate(antD * Math.PI / 2);
+    ctx.beginPath();
+    ctx.moveTo(0, -r); ctx.lineTo(r * 0.8, r * 0.75); ctx.lineTo(-r * 0.8, r * 0.75);
+    ctx.closePath(); ctx.fill();
+    ctx.restore();
+  } else {
+    ctx.shadowColor = '#ff5d4a'; ctx.shadowBlur = 10 * dpr;
+    ctx.beginPath(); ctx.arc(ax, ay, 3 * dpr, 0, Math.PI * 2); ctx.fill();
+    ctx.shadowBlur = 0;
+  }
+}
+
+// ---------- Loop ----------
+const SPEEDS = [1, 2, 5, 10, 25, 50, 100, 250, 1000, 5000, 25000, 100000, 1000000, Infinity];
+let speedIdx = SPEEDS.length - 1, running = true;
+let rate = 0, rateSteps = 0, rateT = performance.now();
+
+function frame() {
+  if (running && !halted) {
+    const sp = SPEEDS[speedIdx];
+    if (sp === Infinity) {
+      // As many steps as fit in ~11 ms, every frame.
+      const t0 = performance.now();
+      do simulate(65536); while (!halted && performance.now() - t0 < 11);
+    } else simulate(sp);
+    freezeFar();
+  }
+  const now = performance.now();
+  if (now - rateT >= 500) {
+    rate = (steps - rateSteps) * 1000 / (now - rateT);
+    rateSteps = steps; rateT = now;
+  }
+  updateView();
+  render();
+  updateHud();
+  requestAnimationFrame(frame);
+}
+
+// ---------- HUD & input ----------
+const $ = id => document.getElementById(id);
+const msg = $('msg'), hud = $('hud');
+const fmt = n => Math.round(n).toLocaleString('en-US');
+
+function updateHud() {
+  $('sSteps').textContent = fmt(steps);
+  $('sRate').textContent = running ? fmt(rate) : '0';
+  $('sLit').textContent = fmt(lit);
+  $('sPos').textContent = `${antX}, ${-antY}`;
+  $('sSize').textContent = `${fmt(maxX - minX + 1)} × ${fmt(maxY - minY + 1)}`;
+}
+
+function setMode(m) {
+  mode = m;
+  $('bFit').classList.toggle('on', m === 'fit');
+  $('bFollow').classList.toggle('on', m === 'follow');
+  if (m === 'follow' && scale < 4 * dpr) scale = 16 * dpr;
+}
+function setRunning(r) {
+  running = r && !halted;
+  $('bPlay').textContent = running ? 'Pause' : 'Play';
+  rateSteps = steps; rateT = performance.now(); rate = 0;
+}
+function setSpeed(i) {
+  speedIdx = i;
+  $('speed').value = i;
+  const sp = SPEEDS[i];
+  $('speedLabel').textContent = sp === Infinity ? 'MAX' : `${fmt(sp)}/frame`;
+}
+function zoomAt(px, py, f) {
+  const wx = camX + (px - W / 2) / scale, wy = camY + (py - H / 2) / scale;
+  scale = Math.min(80 * dpr, Math.max(1e-6, scale * f));
+  camX = wx - (px - W / 2) / scale; camY = wy - (py - H / 2) / scale;
+  setMode('free');
+}
+
+$('bPlay').onclick = () => setRunning(!running);
+$('bStep').onclick = () => { setRunning(false); simulate(1); };
+$('bReset').onclick = () => { reset(); scale = 24 * dpr; camX = camY = 0.5; setMode('fit'); setRunning(true); };
+$('bFit').onclick = () => setMode('fit');
+$('bFollow').onclick = () => setMode(mode === 'follow' ? 'free' : 'follow');
+$('speed').oninput = e => setSpeed(+e.target.value);
+
+canvas.addEventListener('wheel', e => {
+  e.preventDefault();
+  zoomAt(e.clientX * dpr, e.clientY * dpr, Math.exp(-e.deltaY * 0.0015));
+}, { passive: false });
+
+let drag = null;
+canvas.addEventListener('pointerdown', e => {
+  drag = { x: e.clientX, y: e.clientY };
+  canvas.setPointerCapture(e.pointerId);
+  canvas.classList.add('dragging');
+});
+canvas.addEventListener('pointermove', e => {
+  if (!drag) return;
+  camX -= (e.clientX - drag.x) * dpr / scale;
+  camY -= (e.clientY - drag.y) * dpr / scale;
+  drag = { x: e.clientX, y: e.clientY };
+  setMode('free');
+});
+const endDrag = () => { drag = null; canvas.classList.remove('dragging'); };
+canvas.addEventListener('pointerup', endDrag);
+canvas.addEventListener('pointercancel', endDrag);
+
+addEventListener('keydown', e => {
+  if (e.target.tagName === 'INPUT' && e.key !== ' ') return;
+  switch (e.key) {
+    case ' ': e.preventDefault(); setRunning(!running); break;
+    case 's': case 'S': $('bStep').click(); break;
+    case 'r': case 'R': $('bReset').click(); break;
+    case 'f': case 'F': setMode('fit'); break;
+    case 'a': case 'A': $('bFollow').click(); break;
+    case 'h': case 'H': hud.classList.toggle('hidden'); break;
+    case '+': case '=': zoomAt(W / 2, H / 2, 1.25); break;
+    case '-': case '_': zoomAt(W / 2, H / 2, 0.8); break;
+  }
+});
+addEventListener('resize', resize);
+
+resize();
+reset();
+scale = 24 * dpr;
+setSpeed(speedIdx);
+setMode('fit');
+requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
